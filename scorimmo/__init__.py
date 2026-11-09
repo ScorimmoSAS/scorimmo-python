@@ -2,6 +2,9 @@
 from .client import (
     AdditionalFieldsResource,
     AppointmentsResource,
+    CampaignContactsResource,
+    CampaignFieldsResource,
+    CampaignsResource,
     CommentsResource,
     CustomersResource,
     FormResource,
@@ -17,7 +20,9 @@ from .client import (
     StoresResource,
     UsersResource,
     WebCallbacksResource,
+    WebhooksResource,
 )
+from .oauth import ScorimmoOAuth
 from .webhook import ScorimmoWebhook, WebhookAuthError, WebhookValidationError
 
 __version__ = "0.2.0"
@@ -25,6 +30,7 @@ __all__ = [
     "ScorimmoClient",
     "ScorimmoApiError",
     "ScorimmoAuthError",
+    "ScorimmoOAuth",
     "ScorimmoWebhook",
     "WebhookAuthError",
     "WebhookValidationError",
@@ -43,4 +49,8 @@ __all__ = [
     "RequestFieldsResource",
     "FormResource",
     "WebCallbacksResource",
+    "CampaignsResource",
+    "CampaignFieldsResource",
+    "CampaignContactsResource",
+    "WebhooksResource",
 ]

@@ -28,6 +28,10 @@ class ScorimmoClient:
         # récupérer le nouveau refresh token après le premier appel :
         client.get_refresh_token()
 
+    Authentification par refresh token OAuth (voir :class:`scorimmo.oauth.ScorimmoOAuth`) ::
+
+        client = ScorimmoClient(refresh_token=persisted_token, oauth_client_id=client_id)
+
     Ressources disponibles :
       * ``client.leads``             — Demandes de contact
       * ``client.appointments``      — Rendez-vous
@@ -43,6 +47,14 @@ class ScorimmoClient:
       * ``client.request_fields``    — Champs de demande par agence/intérêt
       * ``client.form``              — Soumission de formulaires publics (Scope: ROLE_API_FORM_WRITE)
       * ``client.web_callbacks``     — Déclenchement d'appels sortants (auth par clé WCB)
+      * ``client.campaigns``         — Campagnes d'appels
+      * ``client.campaign_fields``   — Questions des campagnes
+      * ``client.campaign_contacts`` — Contacts des campagnes (lecture et injection)
+      * ``client.webhooks``          — Abonnements webhook et historique des erreurs
+
+    :param token_name:      Nom de la session (100 caractères max), affiché par :meth:`list_tokens`.
+    :param oauth_client_id: Client OAuth à qui ``refresh_token`` a été émis : le renouvellement
+                            passe alors par /api/v2/oauth/token au lieu de /api/v2/auth/refresh.
     """
 
     def __init__(
@@ -55,12 +67,18 @@ class ScorimmoClient:
         timeout: float = 25.0,
         logger: logging.Logger | None = None,
         http_client: httpx.Client | None = None,
+        token_name: str | None = None,
+        oauth_client_id: str | None = None,
     ) -> None:
         if email is None and refresh_token is None:
             raise ValueError(
                 "ScorimmoClient requires either email+password or a refresh_token."
             )
+        if oauth_client_id is not None and refresh_token is None:
+            raise ValueError("ScorimmoClient requires a refresh_token when oauth_client_id is set.")
 
+        self._token_name = token_name
+        self._oauth_client_id = oauth_client_id
         self._email = email
         self._password = password
         self._base_url = base_url.rstrip("/")
@@ -92,6 +110,10 @@ class ScorimmoClient:
         self.request_fields = RequestFieldsResource(self)
         self.form = FormResource(self)
         self.web_callbacks = WebCallbacksResource(self)
+        self.campaigns = CampaignsResource(self)
+        self.campaign_fields = CampaignFieldsResource(self)
+        self.campaign_contacts = CampaignContactsResource(self)
+        self.webhooks = WebhooksResource(self)
 
     # ── Token management ─────────────────────────────────────────────────────
 
@@ -136,12 +158,10 @@ class ScorimmoClient:
             )
 
         self._logger.info("[Scorimmo] Obtaining new access token for %s", self._email)
-        response = self._raw_request(
-            "POST",
-            "/api/v2/auth/token",
-            {"email": self._email, "password": self._password},
-            authenticate=False,
-        )
+        body: dict[str, Any] = {"email": self._email, "password": self._password}
+        if self._token_name is not None:
+            body["name"] = self._token_name
+        response = self._raw_request("POST", "/api/v2/auth/token", body, authenticate=False)
         if "access_token" not in response:
             raise ScorimmoAuthError("Authentication failed: no access_token in response")
         self._apply_token_response(response)
@@ -173,12 +193,37 @@ class ScorimmoClient:
         :param refresh_token: ``None`` = révoquer tous les tokens.
         """
         self._logger.info("[Scorimmo] Revoking token(s), revoke_all=%s", refresh_token is None)
+
+        # L'endpoint exige un Bearer, dont l'obtention peut faire tourner le refresh token courant.
+        current = self._refresh_token
+        self.get_token()
+        if refresh_token is not None and refresh_token == current:
+            refresh_token = self._refresh_token
+
         body = (
             {"refresh_token": refresh_token}
             if refresh_token is not None
             else {"revoke_all": True}
         )
-        return self._raw_request("POST", "/api/v2/auth/revoke", body, authenticate=False)
+        return self.request("POST", "/api/v2/auth/revoke", body)
+
+    def list_tokens(self) -> dict[str, Any]:
+        """
+        Liste les refresh tokens actifs du compte (5 au maximum).
+        GET /api/v2/auth/tokens.
+
+        :returns: ``{code, data: [{id, name, ip_address, user_agent, source, created_at, expires_at}]}``.
+        """
+        return self.request("GET", "/api/v2/auth/tokens")
+
+    def delete_token(self, token_id: int) -> dict[str, Any]:
+        """
+        Révoque un refresh token par son identifiant (voir :meth:`list_tokens`).
+        DELETE /api/v2/auth/tokens/{id}.
+
+        :raises ScorimmoApiError: 404 si le token est introuvable.
+        """
+        return self.request("DELETE", f"/api/v2/auth/tokens/{token_id}")
 
     def validate_token(self) -> dict[str, Any]:
         """
@@ -238,16 +283,33 @@ class ScorimmoClient:
 
     def _exchange_refresh_token(self, refresh_token: str) -> dict[str, Any]:
         self._logger.info("[Scorimmo] Refreshing access token")
-        response = self._raw_request(
-            "POST",
-            "/api/v2/auth/refresh",
-            {"refresh_token": refresh_token},
-            authenticate=False,
-        )
+        if self._oauth_client_id is not None:
+            response = self._exchange_oauth_refresh_token(refresh_token, self._oauth_client_id)
+        else:
+            response = self._raw_request(
+                "POST",
+                "/api/v2/auth/refresh",
+                {"refresh_token": refresh_token},
+                authenticate=False,
+            )
         if "access_token" not in response:
             raise ScorimmoAuthError("Token refresh failed: no access_token in response")
         self._apply_token_response(response)
         return response
+
+    def _exchange_oauth_refresh_token(self, refresh_token: str, client_id: str) -> dict[str, Any]:
+        try:
+            return self._raw_request(
+                "POST",
+                "/api/v2/oauth/token",
+                {"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": client_id},
+                authenticate=False,
+            )
+        except ScorimmoApiError as exc:
+            # /oauth/token signale un refresh token rejeté en 400 invalid_grant, et non en 401.
+            if exc.api_code == "invalid_grant":
+                raise ScorimmoAuthError(str(exc)) from exc
+            raise
 
     def _raw_request(
         self,
@@ -279,13 +341,29 @@ class ScorimmoClient:
             data = {}
 
         if status < 200 or status >= 300:
-            message = data.get("message") if isinstance(data, dict) else None
-            message = message or response.reason_phrase or f"HTTP {status}"
-            code = data.get("code") if isinstance(data, dict) else None
+            error_body: dict[str, Any] = data if isinstance(data, dict) else {}
+            # Les endpoints /auth répondent { code, error }, /oauth { error, error_description },
+            # les autres { status, code, message }.
+            message = (
+                error_body.get("message")
+                or error_body.get("error_description")
+                or error_body.get("error")
+                or response.reason_phrase
+                or f"HTTP {status}"
+            )
+            code = error_body.get("code") or error_body.get("error")
 
             if not authenticate and status == 401:
                 raise ScorimmoAuthError(message)
-            raise ScorimmoApiError(message, status_code=status, api_code=code)
+
+            retry_after = response.headers.get("Retry-After", "")
+            raise ScorimmoApiError(
+                message,
+                status_code=status,
+                api_code=code,
+                body=error_body,
+                retry_after=int(retry_after) if retry_after.isdigit() else None,
+            )
 
         return data
 
@@ -456,7 +534,7 @@ class LeadsResource(_AbstractResource):
         Filtres acceptés (voir README) : ``store_id``, ``seller_id``, ``status``,
         ``substatus``, ``interest``, ``origin``, ``contact_type``, ``purpose``,
         ``customer_first_name``, ``customer_last_name``, ``customer.email``,
-        ``customer.phone``, ``external_lead_id``, ``requests_reference``, ``ids``,
+        ``customer.phone``, ``requests_reference``, ``ids``,
         ``include``, et opérateurs bracket ``created_at[eq|gte|lte]`` /
         ``updated_at[eq|gte|lte]``.
         """
@@ -722,6 +800,8 @@ class AdditionalFieldsResource(_AbstractResource):
     Endpoints couverts : GET /api/v2/additional_fields.
 
     Scope: ROLE_API_REF_READ (ref:read)
+
+    Le ``type`` retourné vaut ``string``, ``number``, ``integer``, ``boolean`` ou ``choice``.
     """
 
     base_path = "/api/v2/additional_fields"
@@ -734,6 +814,8 @@ class RequestFieldsResource(_AbstractResource):
     Endpoints couverts : GET /api/v2/requests/fields.
 
     Scope: ROLE_API_REF_READ (ref:read)
+
+    Le ``type`` retourné vaut ``string``, ``number``, ``integer``, ``boolean`` ou ``choice``.
     """
 
     base_path = "/api/v2/requests/fields"
@@ -762,9 +844,10 @@ class FormResource(_AbstractResource):
         Scope: ROLE_API_FORM_WRITE
 
         Champs requis : ``store_id``, ``libelle_id``, ``to_email``, ``origin``, ``message``.
-        Champs optionnels : ``subject``, ``customer`` (civility ``M.``/``Mme``, first_name,
-        last_name, email, phone), ``requests`` (liste de mappings
-        label→valeur), ``additional_fields`` (idem), ``external_lead_id``.
+        ``to_email`` est une adresse unique. Champs optionnels : ``subject``, ``customer``
+        (title ``M.``/``Mme``, first_name, last_name, email, phone), ``requests_type``,
+        ``requests`` (liste de mappings label→valeur), ``additional_fields`` (idem),
+        ``external_lead_id``.
 
         :returns: ``{"status": 200, "message": "email created", "id": ..., "store_id": ...,
                      "libelle_id": ..., "origin": ...}``.
@@ -774,7 +857,16 @@ class FormResource(_AbstractResource):
         for required in self._REQUIRED:
             if required not in data:
                 raise ValueError(f'submit() requires "{required}" in payload')
-        return self._client.request("POST", self.base_path, dict(data))
+
+        payload = dict(data)
+        customer = payload.get("customer")
+        # `customer.civility` est devenu `title` : l'API ignorerait l'ancienne clé sans erreur.
+        if isinstance(customer, Mapping) and "civility" in customer:
+            customer = dict(customer)
+            customer.setdefault("title", customer.pop("civility"))
+            payload["customer"] = customer
+
+        return self._client.request("POST", self.base_path, payload)
 
 
 class WebCallbacksResource(_AbstractResource):
@@ -800,11 +892,14 @@ class WebCallbacksResource(_AbstractResource):
 
         :param key:            Clé personnelle WebCallback (fournie par Scorimmo, distincte
                                du couple email/password).
-        :param number_to_call: Numéro de téléphone destinataire au format international ou local.
+        :param number_to_call: Fixe ou mobile de France métropolitaine (ex : ``0612345678`` ou
+                               ``+33612345678``) ; numéros surtaxés, courts, étrangers et
+                               d'outre-mer refusés (400).
 
         :returns: ``{"results": [...], "information": 200}``.
 
         :raises ValueError: Si l'un des deux paramètres est vide.
+        :raises ScorimmoApiError: 429 si trop de demandes : réessayer après ``exc.retry_after`` secondes.
         """
         if not key or not number_to_call:
             raise ValueError('launch() requires both "key" and "number_to_call" to be non-empty')
@@ -815,6 +910,217 @@ class WebCallbacksResource(_AbstractResource):
             self.base_path,
             {"key": key, "number_to_call": number_to_call},
         )
+
+
+# ── Campaigns ─────────────────────────────────────────────────────────────────
+
+class CampaignsResource(_AbstractResource):
+    """
+    Ressource Campaigns — campagnes d'appels des points de vente accessibles.
+
+    Endpoints couverts : GET /api/v2/campaigns, GET /api/v2/campaigns/{id}.
+
+    Scope: ROLE_API_CAMPAIGN_READ (campaign:read)
+
+    Sert à découvrir les identifiants de campagne et à savoir lesquelles sont ouvertes
+    (``status="open"``) avant d'y injecter des contacts via :class:`CampaignContactsResource`.
+    """
+
+    base_path = "/api/v2/campaigns"
+    sort_fields = ("id", "name", "start", "end")
+    _STATUSES = ("upcoming", "open", "closed")
+
+    def list(self, **query: Any) -> dict[str, Any]:
+        """
+        Liste les campagnes avec filtrage optionnel.
+
+        Scope: ROLE_API_CAMPAIGN_READ (campaign:read)
+
+        Filtres : ``ids``, ``store_id``, ``status`` (``upcoming`` / ``open`` / ``closed``).
+        """
+        if query.get("status") is not None:
+            self._assert_enum("status", query["status"], self._STATUSES)
+        return super().list(**query)
+
+
+class CampaignFieldsResource(_AbstractResource):
+    """
+    Ressource Campaign Fields — questions configurées sur les campagnes.
+
+    Endpoints couverts : GET /api/v2/campaigns/fields.
+
+    Scope: ROLE_API_CAMPAIGN_READ (campaign:read)
+
+    Utiliser les ``label`` retournés comme clés de ``answers`` des contacts injectés via
+    :meth:`CampaignContactsResource.inject`. Filtres : ``campaign_id``, ``store_id``.
+    """
+
+    base_path = "/api/v2/campaigns/fields"
+
+
+class CampaignContactsResource(_AbstractResource):
+    """
+    Ressource Campaign Contacts — contacts des campagnes d'appels.
+
+    Endpoints couverts :
+
+      * GET  /api/v2/campaigns/contacts        → :meth:`list`
+      * GET  /api/v2/campaigns/contacts/{id}   → :meth:`get`
+      * POST /api/v2/campaigns/contacts        → :meth:`inject`
+
+    Scope: ROLE_API_CAMPAIGN_READ (campaign:read) pour ``get`` / ``list``,
+    ROLE_API_CAMPAIGN_WRITE (campaign:write) pour ``inject``.
+    """
+
+    #: Nombre maximum de contacts acceptés par :meth:`inject`.
+    MAX_CONTACTS = 100
+
+    base_path = "/api/v2/campaigns/contacts"
+    sort_fields = ("id", "created_at", "updated_at", "last_contact_at")
+    _STATUSES = ("new", "recontact", "no_answer", "closed", "validated")
+    _SUB_STATUSES = ("no_follow", "refuse_answer", "delete_contact", "no_answer")
+
+    def list(self, **query: Any) -> dict[str, Any]:
+        """
+        Liste les contacts d'une campagne.
+
+        Scope: ROLE_API_CAMPAIGN_READ (campaign:read)
+
+        Filtres : ``campaign_id`` (obligatoire), ``ids``, ``status``, ``sub_status``,
+        ``created_at[gte]``, ``updated_at[gte]``, ``last_contact_at[gte]``.
+
+        :raises ValueError: Si ``campaign_id`` est absent, ou si ``sort``, ``status`` ou
+                            ``sub_status`` ont une valeur invalide.
+        """
+        if query.get("campaign_id") is None:
+            raise ValueError('list() requires "campaign_id" in query')
+        if query.get("status") is not None:
+            self._assert_enum("status", query["status"], self._STATUSES)
+        if query.get("sub_status") is not None:
+            self._assert_enum("sub_status", query["sub_status"], self._SUB_STATUSES)
+        return super().list(**query)
+
+    def inject(self, campaign_id: int, contacts: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+        """
+        Injecte jusqu'à 100 contacts dans une campagne.
+
+        Scope: ROLE_API_CAMPAIGN_WRITE (campaign:write)
+
+        Chaque contact est validé séparément : un contact refusé n'empêche pas l'enregistrement
+        des autres. Le compte rendu est retourné même si tous les contacts sont refusés (l'API
+        répond alors 422 avec le même corps) ; consulter ``meta.rejected`` et ``data[].errors``.
+
+        Champs obligatoires : ``last_name``, ``phone``. Champs optionnels : ``first_name``,
+        ``email``, ``title``, ``zip_code``, ``city``, ``legal_name``, ``store_label``,
+        ``comment``, ``answers`` (indexé par les ``label`` de :class:`CampaignFieldsResource`).
+
+        :returns: ``{"data": [{index, status, id?, errors?}], "meta": {received, created, rejected}}``.
+
+        :raises ValueError:       Si ``contacts`` est vide ou dépasse 100 éléments.
+        :raises ScorimmoApiError: 404 campagne introuvable, 409 injection déjà en cours
+                                  (réessayer), 422 campagne clôturée ou corps invalide.
+        """
+        contact_list = [dict(contact) for contact in contacts]
+        if not contact_list or len(contact_list) > self.MAX_CONTACTS:
+            raise ValueError(
+                f"inject() requires between 1 and {self.MAX_CONTACTS} contacts, got: {len(contact_list)}"
+            )
+
+        try:
+            return self._client.request(
+                "POST",
+                self.base_path,
+                {"campaign_id": campaign_id, "contacts": contact_list},
+            )
+        except ScorimmoApiError as exc:
+            if exc.status_code == 422 and "data" in exc.body and "meta" in exc.body:
+                return exc.body
+            raise
+
+
+# ── Webhook subscriptions ─────────────────────────────────────────────────────
+
+class WebhooksResource(_AbstractResource):
+    """
+    Ressource Webhooks — abonnements aux webhooks sortants des points de vente.
+
+    Endpoints couverts :
+
+      * GET    /api/v2/webhooks          → :meth:`list`
+      * GET    /api/v2/webhooks/{id}     → :meth:`get`
+      * GET    /api/v2/webhooks/errors   → :meth:`errors`
+      * POST   /api/v2/webhooks          → :meth:`create`
+      * PATCH  /api/v2/webhooks/{id}     → :meth:`update`
+      * DELETE /api/v2/webhooks/{id}     → :meth:`delete`
+
+    Scope: ROLE_API_WEBHOOK_READ pour ``get`` / ``list`` / ``errors``,
+    ROLE_API_WEBHOOK_WRITE pour ``create`` / ``update`` / ``delete``.
+
+    Codes d'évènement (``events``) : ``CREATION_LEAD``, ``UPDATE_LEAD``, ``NEW_COMMENT``,
+    ``RDV``, ``REMINDER``, ``CLOSE_LEAD``, ``CAMPAIGN_CONTACT_UPDATE``,
+    ``CAMPAIGN_CONTACT_CLOSED``, ``CAMPAIGN_CLOSED``. Les codes ``CAMPAIGN_*`` n'existent
+    qu'en version 2 : l'API répond 400 sur un webhook v1. Ils ne sont pas contrôlés par le
+    SDK : Scorimmo peut en ajouter sans breaking change.
+
+    Pour la réception et la vérification des webhooks, voir :class:`scorimmo.webhook.ScorimmoWebhook`.
+    """
+
+    base_path = "/api/v2/webhooks"
+    sort_fields = ("id", "created_at", "updated_at", "name")
+    _REQUIRED = ("store_id", "name", "url", "events")
+
+    def errors(self, **query: Any) -> dict[str, Any]:
+        """
+        Historique des échecs de livraison des webhooks du compte.
+
+        Scope: ROLE_API_WEBHOOK_READ
+
+        Filtres : ``store_id``, ``webhook_name``, ``code``, ``status`` (code HTTP retourné par
+        l'URL cible), ``created_at[gte]``, ``created_at[lte]``.
+        """
+        self._assert_valid_pagination(query)
+        qs = self._build_query_string(query)
+        return self._client.request("GET", f"{self.base_path}/errors" + (f"?{qs}" if qs else ""))
+
+    def create(self, data: Mapping[str, Any]) -> dict[str, Any]:
+        """
+        Crée un webhook sur un point de vente. La version du webhook (champ ``version`` de la
+        réponse) est fixée par Scorimmo.
+
+        Scope: ROLE_API_WEBHOOK_WRITE
+
+        Champs requis : ``store_id``, ``name``, ``url``, ``events``. Champs optionnels :
+        ``headers`` (liste de ``{"key": ..., "value": ...}``), ``interests`` (vide ou omis =
+        tous les univers).
+
+        :raises ValueError: Si un champ requis est manquant.
+        """
+        for required in self._REQUIRED:
+            if required not in data:
+                raise ValueError(f'create() requires "{required}" in payload')
+        return self._client.request("POST", self.base_path, dict(data))
+
+    def update(self, resource_id: int, data: Mapping[str, Any]) -> dict[str, Any]:
+        """
+        Mise à jour partielle d'un webhook (seuls les champs transmis sont modifiés).
+
+        Scope: ROLE_API_WEBHOOK_WRITE
+
+        Champs modifiables : ``name``, ``url``, ``events``, ``headers``, ``interests``.
+
+        :raises ValueError: Si ``data`` est vide.
+        """
+        if not data:
+            raise ValueError("update() requires at least one field to modify")
+        return self._client.request("PATCH", f"{self.base_path}/{resource_id}", dict(data))
+
+    def delete(self, resource_id: int) -> None:
+        """
+        Supprime un webhook.
+
+        Scope: ROLE_API_WEBHOOK_WRITE
+        """
+        self._client.request("DELETE", f"{self.base_path}/{resource_id}")
 
 
 # ── Exceptions ────────────────────────────────────────────────────────────────
@@ -828,12 +1134,27 @@ class ScorimmoApiError(Exception):
     :ivar api_code:    Identifiant d'erreur applicatif éventuellement retourné dans le
                        body JSON (ex : ``'VALIDATION_ERROR'``, ``'FORBIDDEN'``,
                        ``'NOT_FOUND'``, ou un entier).
+    :ivar body:        Corps JSON décodé de la réponse d'erreur (vide pour une erreur réseau).
+    :ivar retry_after: Délai en secondes indiqué par le header ``Retry-After`` (429), sinon ``None``.
     """
 
-    def __init__(self, message: str, status_code: int, api_code: str | int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int,
+        api_code: str | int | None = None,
+        body: dict[str, Any] | None = None,
+        retry_after: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.api_code = api_code
+        self.body = body if body is not None else {}
+        self.retry_after = retry_after
+
+    def get_field_errors(self) -> list[dict[str, str]]:
+        """Retourne le détail des champs refusés d'une erreur de validation (422)."""
+        return self.body.get("errors") or []
 
 
 class ScorimmoAuthError(Exception):

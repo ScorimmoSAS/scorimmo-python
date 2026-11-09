@@ -19,6 +19,7 @@ SDK officiel Python pour la plateforme [Scorimmo](https://pro.scorimmo.com) — 
 - [Intégration Flask](#intégration-flask)
 - [Référence — Ressources](#référence--ressources)
 - [Référence — Gestion des tokens](#référence--gestion-des-tokens)
+- [Référence — Authentification OAuth](#référence--authentification-oauth)
 - [Référence — Événements webhook](#référence--événements-webhook)
 - [Gestion des erreurs](#gestion-des-erreurs)
 - [Support](#support)
@@ -139,7 +140,6 @@ Filtres complets disponibles :
 | `customer_last_name` | `str` | Nom du contact |
 | `customer.email` | `str` | Email (à passer via `**{"customer.email": …}`) |
 | `customer.phone` | `str` | Téléphone (OR sur phone/other_phone) |
-| `external_lead_id` | `str` | Référence CRM |
 | `requests_reference` | `str` | Référence du bien |
 | `ids` | `str` | IDs multiples séparés par virgule |
 | `created_at[gte\|lte\|eq]` | `str` | Filtres de date ISO 8601 |
@@ -200,6 +200,10 @@ try:
         "new_rdv":      on_new_rdv,
         "new_reminder": on_new_reminder,
         "closure_lead": on_closure_lead,
+        # Webhooks v2 uniquement :
+        "campaign_contact_updated": on_campaign_contact_updated,
+        "campaign_contact_closed":  on_campaign_contact_closed,
+        "campaign_closed":          on_campaign_closed,
         # Événement futur inconnu (arrivé avec X-Scorimmo-Event: webhook.<name>) :
         "unknown":      lambda event: print(f"Événement inconnu : {event}"),
     })
@@ -238,6 +242,9 @@ Correspondance entre le champ `event` du payload et `X-Scorimmo-Event` :
 | `new_comment` | `lead.comment_added` |
 | `new_rdv` | `lead.appointment_created` |
 | `new_reminder` | `lead.reminder_created` |
+| `campaign_contact_updated` | `campaign.contact_updated` |
+| `campaign_contact_closed` | `campaign.contact_closed` |
+| `campaign_closed` | `campaign.closed` |
 | _(événement futur inconnu)_ | `webhook.<name>` |
 
 > Enregistrez un handler `'unknown'` pour capturer les événements futurs non encore modélisés — Scorimmo peut ajouter de nouveaux événements sans breaking change.
@@ -246,11 +253,11 @@ Correspondance entre le champ `event` du payload et `X-Scorimmo-Event` :
 
 Scorimmo effectue jusqu'à **6 tentatives de livraison** (initial + 5 retries) avec backoff exponentiel (5 s → 60 s max). Le corps et la signature sont identiques à chaque retry.
 
-Aucun `Idempotency-Key` n'est envoyé — votre receveur doit être idempotent, typiquement en dédupliquant sur `(event, lead_id, created_at)` ou `(event, id, updated_at)` selon le type d'événement.
+Aucun `Idempotency-Key` n'est envoyé — votre receveur doit être idempotent, typiquement en dédupliquant sur `(event, lead_id, created_at)` ou `(event, id, updated_at)` selon le type d'événement. Pour les campagnes : `(event, contact_id, updated_at)`, `(event, contact_id, closed_at)` ou `(event, campaign_id, closed_at)`.
 
 ### Configurer le webhook chez Scorimmo
 
-Une fois votre endpoint déployé, transmettez les informations suivantes à votre **account manager Scorimmo** (voir [Support](#support)) :
+Un compte disposant du droit `ROLE_API_WEBHOOK_WRITE` peut créer l'abonnement lui-même avec [`client.webhooks.create()`](#abonnements-webhook--clientwebhooks). Sinon, une fois votre endpoint déployé, transmettez les informations suivantes à votre **account manager Scorimmo** (voir [Support](#support)) :
 
 ```
 URL du webhook : https://votre-app.com/webhook/scorimmo
@@ -289,6 +296,9 @@ Authentification (au choix, fortement recommandé) :
   ☑ Rendez-vous         (new_rdv)
   ☑ Rappel              (new_reminder)
   ☑ Clôture lead        (closure_lead)
+  ☑ Contact de campagne modifié (campaign_contact_updated) — webhook v2 uniquement
+  ☑ Contact de campagne clôturé (campaign_contact_closed)  — webhook v2 uniquement
+  ☑ Campagne clôturée           (campaign_closed)          — webhook v2 uniquement
 
 Point(s) de vente concerné(s) : [indiquez vos points de vente]
 ```
@@ -438,12 +448,12 @@ Soumission d'un formulaire de contact qui crée un lead et envoie un email au de
 response = client.form.submit({
     "store_id":   776,
     "libelle_id": 12,
-    "to_email":   "contact@agence.fr",           # ou list de destinataires
+    "to_email":   "contact@agence.fr",
     "origin":     "Site web",
     "message":    "Je souhaite visiter le bien X.",
     "subject":    "Demande de visite",           # optionnel
     "customer": {
-        "civility":   "M.",
+        "title":      "M.",                      # anciennement `civility`
         "first_name": "Jean",
         "last_name":  "Dupont",
         "email":      "jean@example.com",
@@ -464,6 +474,56 @@ Déclenche un appel depuis le PBX Scorimmo vers un numéro. **N'utilise pas** l'
 client.web_callbacks.launch("votre-cle-wcb", "+33612345678")
 # {"results": ["..."], "information": 200}
 ```
+
+Seuls les fixes et mobiles de France métropolitaine sont acceptés (`400` sinon). En cas de `429`, réessayez après `e.retry_after` secondes.
+
+### Campagnes — `client.campaigns`, `client.campaign_fields`, `client.campaign_contacts`
+
+**Scopes requis : `ROLE_API_CAMPAIGN_READ`** (`campaign:read`) en lecture, **`ROLE_API_CAMPAIGN_WRITE`** (`campaign:write`) pour l'injection.
+
+| Ressource | Paramètres de `list()` | Tri |
+|---|---|---|
+| `campaigns` | `ids`, `store_id`, `status` (`upcoming`, `open`, `closed`) | `id`, `name`, `start`, `end` |
+| `campaign_fields` | `campaign_id`, `store_id` | - |
+| `campaign_contacts` | `campaign_id` (obligatoire), `ids`, `status` (`new`, `recontact`, `no_answer`, `closed`, `validated`), `sub_status` (`no_follow`, `refuse_answer`, `delete_contact`, `no_answer`), `created_at[gte]`, `updated_at[gte]`, `last_contact_at[gte]` (à passer via `**{"last_contact_at[gte]": …}`) | `id`, `created_at`, `updated_at`, `last_contact_at` |
+
+`campaign_contacts.inject()` ajoute jusqu'à 100 contacts à une campagne. `last_name` et `phone` sont obligatoires ; les clés de `answers` sont les `label` retournés par `campaign_fields`. Chaque contact est validé séparément :
+
+```python
+report = client.campaign_contacts.inject(12, [
+    {"last_name": "Dupont", "phone": "0612345678", "answers": {"Budget": 250000}},
+    {"last_name": "Martin", "phone": "invalide"},
+])
+# report["meta"] == {"received": 2, "created": 1, "rejected": 1}
+# report["data"][1] == {"index": 1, "status": "rejected", "errors": [{"field": "phone", "message": "..."}]}
+```
+
+Le compte rendu est retourné même si tous les contacts sont refusés. Une erreur est levée si la campagne est introuvable (`404`) ou clôturée (`422`), ou si une autre injection est en cours sur la campagne (`409` : réessayez quelques secondes plus tard).
+
+### Abonnements webhook — `client.webhooks`
+
+**Scopes requis : `ROLE_API_WEBHOOK_READ`** en lecture, **`ROLE_API_WEBHOOK_WRITE`** en écriture.
+
+```python
+hook = client.webhooks.create({
+    "store_id":  5,
+    "name":      "CRM sync",
+    "url":       "https://votre-app.com/webhook/scorimmo",
+    "events":    ["CREATION_LEAD", "UPDATE_LEAD"],
+    "headers":   [{"key": "X-Signature-256", "value": "sha256=votre-secret"}],  # optionnel
+    "interests": ["Location"],                                                  # optionnel : tous par défaut
+})
+
+client.webhooks.update(hook["id"], {"events": ["CLOSE_LEAD"]})
+client.webhooks.delete(hook["id"])
+
+# Échecs de livraison
+errors = client.webhooks.errors(store_id=5, status=500)
+```
+
+Codes d'évènement : `CREATION_LEAD`, `UPDATE_LEAD`, `NEW_COMMENT`, `RDV`, `REMINDER`, `CLOSE_LEAD`, `CAMPAIGN_CONTACT_UPDATE`, `CAMPAIGN_CONTACT_CLOSED`, `CAMPAIGN_CLOSED`. Les codes `CAMPAIGN_*` sont réservés aux webhooks en version 2 : vérifiez le champ `version` de vos webhooks, l'API répond `400` sur un webhook v1.
+
+`list()` accepte `ids`, `store_id`, `name`, `version`, `event`, `created_at[gte]`, `created_at[lte]` et le tri sur `id`, `created_at`, `updated_at`, `name`. `errors()` accepte `store_id`, `webhook_name`, `code`, `status` (code HTTP retourné par votre URL), `created_at[gte]`, `created_at[lte]`.
 
 ---
 
@@ -492,6 +552,10 @@ new_refresh_token = client.get_refresh_token()
 
 > **Rotation automatique :** chaque refresh token ne peut être utilisé qu'une seule fois. Le nouveau refresh token est disponible via `get_refresh_token()` après chaque renouvellement.
 
+> **Limite de 5 refresh tokens actifs par compte.** Chaque authentification par email/password en crée un, et le 6e appel échoue en `403`. Persistez le refresh token plutôt que de vous authentifier à chaque exécution. En cas de blocage, libérez une place avec `list_tokens()` et `delete_token()`, ou `revoke_token()`.
+
+Le paramètre `token_name` du constructeur (100 caractères max) nomme la session créée par email/password, pour la retrouver dans `list_tokens()`.
+
 Méthodes disponibles :
 
 - `client.get_token() -> str`
@@ -499,6 +563,78 @@ Méthodes disponibles :
 - `client.refresh_access_token(refresh_token) -> dict`
 - `client.revoke_token(refresh_token=None) -> dict` — `None` révoque tous les tokens du compte
 - `client.validate_token() -> dict` — retourne `version`, `status`, `authenticated`, `scopes`, `stores_id`, `interests`
+- `client.list_tokens() -> dict` — refresh tokens actifs (`data` : `id`, `name`, `ip_address`, `user_agent`, `source`, `created_at`, `expires_at`)
+- `client.delete_token(token_id) -> dict` — révoque un refresh token par son identifiant
+
+---
+
+## Référence — Authentification OAuth
+
+Pour un outil tiers qui agit au nom d'un utilisateur Scorimmo sans manipuler son mot de passe (`authorization_code` + PKCE). Le compte qui autorise doit disposer de `ROLE_API`. Pour une intégration serveur à serveur, préférez l'authentification par email/password.
+
+**1. Enregistrer l'outil** — une seule fois par outil, puis conserver le `client_id` :
+
+```python
+from scorimmo import ScorimmoClient, ScorimmoOAuth
+
+oauth = ScorimmoOAuth()
+registration = oauth.register(["https://votre-app.com/oauth/callback"], "Mon outil")
+client_id = registration["client_id"]
+```
+
+Hors `localhost`, l'URL de callback doit être en `https` sur un hôte autorisé par Scorimmo. Les adresses refusées sont retirées sans erreur : vérifiez `redirect_uris` dans la réponse.
+
+**2. Rediriger l'utilisateur vers l'écran de consentement :**
+
+```python
+pkce = ScorimmoOAuth.generate_pkce()
+state = ScorimmoOAuth.generate_state()
+
+session["oauth"] = {"verifier": pkce["code_verifier"], "state": state}
+
+return redirect(oauth.authorization_url(
+    client_id,
+    "https://votre-app.com/oauth/callback",
+    pkce["code_challenge"],
+    state,
+))
+```
+
+**3. Sur le callback, échanger le code** (usage unique, valable 60 secondes) :
+
+```python
+if not secrets.compare_digest(session["oauth"]["state"], request.args.get("state", "")):
+    abort(400)
+
+if "error" in request.args:
+    # Refus de l'utilisateur ou compte sans accès API : request.args["error_description"]
+    abort(403)
+
+tokens = oauth.exchange_code(
+    request.args["code"],
+    session["oauth"]["verifier"],
+    "https://votre-app.com/oauth/callback",
+    client_id,
+)
+# → persister tokens["refresh_token"] côté serveur, jamais dans le navigateur
+```
+
+**4. Appeler l'API :**
+
+```python
+scorimmo = ScorimmoClient(refresh_token=tokens["refresh_token"], oauth_client_id=client_id)
+
+leads = scorimmo.leads.list()
+
+# → re-persister après chaque session
+new_refresh_token = scorimmo.get_refresh_token()
+```
+
+> **Persistez chaque nouveau refresh token.** Présenter un refresh token déjà remplacé révoque toute la chaîne, et l'utilisateur doit alors autoriser l'outil à nouveau. Dans ce cas, le client lève une `ScorimmoAuthError`.
+
+Pour déconnecter l'outil : `oauth.revoke(refresh_token)`. L'API répond `200` même si le token est inconnu, et l'access token déjà émis reste valable jusqu'à son expiration.
+
+Les erreurs de `register()`, `exchange_code()` et `revoke()` lèvent une `ScorimmoApiError`, avec le code OAuth dans `e.api_code` (`invalid_grant`, `invalid_client`, `invalid_redirect_uri`, `access_denied`…).
 
 ---
 
@@ -540,6 +676,18 @@ def on_closure_lead(event: dict) -> None:
         ...
 ```
 
+### `campaign_contact_updated` — Contact de campagne modifié
+
+Webhooks v2 uniquement. `contact_id`, `campaign_id`, `store_id`, `updated_at`, puis les seuls champs modifiés : `status`, `sub_status` (peut valoir `null`), `answers` (réponses nouvelles ou changées, indexées par `label`), `customer` (champs modifiés, `null` pour un champ vidé). Un passage à `closed` ou `validated` émet `campaign_contact_closed` à la place.
+
+### `campaign_contact_closed` — Contact de campagne clôturé
+
+Webhooks v2 uniquement. État complet du contact à son passage à `closed` ou `validated` : `contact_id`, `campaign_id`, `store_id`, `status`, `sub_status`, `customer`, `answers` (une entrée par question, `null` sans réponse), `comment`, `call_count`, `first_contact_at`, `last_contact_at`, `closed_at`. La clôture manuelle d'une campagne n'émet aucun évènement par contact : seul `campaign_closed` part.
+
+### `campaign_closed` — Campagne clôturée
+
+Webhooks v2 uniquement. `campaign_id`, `store_id`, `name`, `start`, `end` (`Y-m-d`), `closed_at` (`Y-m-d H:i:s`), `close_reason` (`manual` pour une clôture manuelle, `end_date` si la date de fin est atteinte).
+
 > Pour la structure complète de chaque payload, consultez la [documentation webhooks](https://pro.scorimmo.com/webhook/doc).
 
 ---
@@ -560,7 +708,11 @@ except ScorimmoAuthError:
     print("Erreur d'authentification")
 except ScorimmoApiError as e:
     print(f"Erreur API {e.status_code} ({e.api_code}) : {e}")
-    # Codes courants : 400 (VALIDATION_ERROR), 403 (FORBIDDEN), 404 (NOT_FOUND)
+    # Codes courants : 400 (VALIDATION_ERROR), 403 (FORBIDDEN), 404 (NOT_FOUND),
+    # 422 (validation), 429 (trop de requêtes)
+    champs_refuses = e.get_field_errors()  # [{"field": "email", "message": "..."}] sur un 422
+    delai = e.retry_after                  # secondes à attendre sur un 429, sinon None
+    corps = e.body                         # corps JSON complet de la réponse d'erreur
 
 # Erreurs webhook
 try:
