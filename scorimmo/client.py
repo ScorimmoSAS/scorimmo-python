@@ -8,6 +8,8 @@ from urllib.parse import urlencode
 
 import httpx
 
+from ._version import USER_AGENT
+
 
 # ── Client ────────────────────────────────────────────────────────────────────
 
@@ -92,7 +94,7 @@ class ScorimmoClient:
         self._http = http_client or httpx.Client(
             base_url=self._base_url,
             timeout=timeout,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": USER_AGENT},
         )
 
         # Resources

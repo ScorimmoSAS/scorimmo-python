@@ -1,4 +1,5 @@
 """SDK Python officiel Scorimmo — client API v2 & récepteur webhook."""
+from ._version import __version__
 from .client import (
     AdditionalFieldsResource,
     AppointmentsResource,
@@ -25,8 +26,8 @@ from .client import (
 from .oauth import ScorimmoOAuth
 from .webhook import ScorimmoWebhook, WebhookAuthError, WebhookValidationError
 
-__version__ = "0.2.0"
 __all__ = [
+    "__version__",
     "ScorimmoClient",
     "ScorimmoApiError",
     "ScorimmoAuthError",
