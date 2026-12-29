@@ -64,7 +64,7 @@ response = client.form.submit({
     "message": "Je souhaite visiter le bien X.",
     "subject": "Demande de visite",
     "customer": {
-        "civility": "M.",
+        "title": "M.",
         "first_name": "Jean",
         "last_name": "Dupont",
         "email": "jean@example.com",

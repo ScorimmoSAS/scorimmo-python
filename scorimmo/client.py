@@ -353,7 +353,11 @@ class ScorimmoClient:
                 or response.reason_phrase
                 or f"HTTP {status}"
             )
-            code = error_body.get("code") or error_body.get("error")
+            # /auth/* met le statut HTTP dans `code` et, pour un refus à traiter, un identifiant dans `error`.
+            if error_body.get("error") == "second_factor_required":
+                code = error_body["error"]
+            else:
+                code = error_body.get("code") or error_body.get("error")
 
             if not authenticate and status == 401:
                 raise ScorimmoAuthError(message)
@@ -550,6 +554,9 @@ class LeadsResource(_AbstractResource):
 
         Champs modifiables via PATCH : ``seller_id``, ``origin``, ``external_lead_id``,
         ``external_customer_id``, ``additional_fields`` (remplacement complet du bloc).
+
+        :raises ScorimmoApiError: 409 (``CONFLICT``) si le lead est clôturé ou en attente de
+                                  validation de perte.
         """
         if not data:
             raise ValueError("update() requires at least one field to modify")
@@ -568,8 +575,12 @@ class LeadsResource(_AbstractResource):
         Récupère tous les leads créés ou modifiés après une date donnée.
         Gère automatiquement la pagination et retourne une liste à plat dédupliquée.
 
-        :param date:        ``datetime`` (heure préservée) ou ``str`` au format
-                            ``Y-m-d``, ``Y-m-d H:i:s``, ou ISO 8601.
+        L'API filtre par jour entier : des leads du même jour antérieurs à l'heure demandée
+        peuvent être retournés.
+
+        :param date:        ``datetime`` (envoyé avec son offset ; sans ``tzinfo``, lu dans le
+                            fuseau du compte API) ou ``str`` au format ``Y-m-d``,
+                            ``Y-m-d H:i:s``, ou ISO 8601.
         :param field:       ``'created_at'`` (défaut) ou ``'updated_at'``.
         :param max_pages:   Nombre max de pages (défaut 100 ≈ 10 000 leads).
         :param store_id:    Restreindre à un point de vente ; ``None`` = tous.
@@ -589,7 +600,9 @@ class LeadsResource(_AbstractResource):
             raise ValueError(f'"max_pages" must be >= 1, got: {max_pages}')
 
         if isinstance(date, datetime):
-            iso = date.strftime("%Y-%m-%d %H:%M:%S")
+            # Sans offset, l'API lirait un datetime « aware » dans le fuseau du compte et le filtre
+            # pourrait démarrer au lendemain de l'instant demandé.
+            iso = date.isoformat(sep="T" if date.tzinfo else " ", timespec="seconds")
         else:
             iso = date
 
@@ -736,7 +749,7 @@ class CustomersResource(_AbstractResource):
     Scope: ROLE_API_REF_READ (ref:read)
 
     Le filtre ``phone`` s'applique en OR sur les colonnes ``phone`` et ``other_phone``
-    côté API.
+    côté API. Il accepte l'E.164 (``+33612345678``) et le format national (``0612345678``).
     """
 
     base_path = "/api/v2/customers"
@@ -847,7 +860,7 @@ class FormResource(_AbstractResource):
 
         Champs requis : ``store_id``, ``libelle_id``, ``to_email``, ``origin``, ``message``.
         ``to_email`` est une adresse unique. Champs optionnels : ``subject``, ``customer``
-        (title ``M.``/``Mme``, first_name, last_name, email, phone), ``requests_type``,
+        (title ``mr``/``mrs`` ou ``M.``/``Mme``, first_name, last_name, email, phone), ``requests_type``,
         ``requests`` (liste de mappings label→valeur), ``additional_fields`` (idem),
         ``external_lead_id``.
 
@@ -980,7 +993,7 @@ class CampaignContactsResource(_AbstractResource):
     base_path = "/api/v2/campaigns/contacts"
     sort_fields = ("id", "created_at", "updated_at", "last_contact_at")
     _STATUSES = ("new", "recontact", "no_answer", "closed", "validated")
-    _SUB_STATUSES = ("no_follow", "refuse_answer", "delete_contact", "no_answer")
+    _SUB_STATUSES = ("no_follow", "refuse_answer", "delete_contact", "no_answer", "abandoned")
 
     def list(self, **query: Any) -> dict[str, Any]:
         """
@@ -1061,7 +1074,7 @@ class WebhooksResource(_AbstractResource):
     Codes d'évènement (``events``) : ``CREATION_LEAD``, ``UPDATE_LEAD``, ``NEW_COMMENT``,
     ``RDV``, ``REMINDER``, ``CLOSE_LEAD``, ``CAMPAIGN_CONTACT_UPDATE``,
     ``CAMPAIGN_CONTACT_CLOSED``, ``CAMPAIGN_CLOSED``. Les codes ``CAMPAIGN_*`` n'existent
-    qu'en version 2 : l'API répond 400 sur un webhook v1. Ils ne sont pas contrôlés par le
+    qu'à partir de la version 2 : l'API répond 400 sur un webhook v1. Ils ne sont pas contrôlés par le
     SDK : Scorimmo peut en ajouter sans breaking change.
 
     Pour la réception et la vérification des webhooks, voir :class:`scorimmo.webhook.ScorimmoWebhook`.
@@ -1135,7 +1148,7 @@ class ScorimmoApiError(Exception):
     :ivar status_code: Code HTTP renvoyé par l'API (``0`` pour une erreur réseau).
     :ivar api_code:    Identifiant d'erreur applicatif éventuellement retourné dans le
                        body JSON (ex : ``'VALIDATION_ERROR'``, ``'FORBIDDEN'``,
-                       ``'NOT_FOUND'``, ou un entier).
+                       ``'NOT_FOUND'``, ``'CONFLICT'``, ``'second_factor_required'``, ou un entier).
     :ivar body:        Corps JSON décodé de la réponse d'erreur (vide pour une erreur réseau).
     :ivar retry_after: Délai en secondes indiqué par le header ``Retry-After`` (429), sinon ``None``.
     """

@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -66,6 +67,23 @@ def test_contacts_list_keeps_bracket_filters(api):
 def test_contacts_list_rejects_unknown_sub_status():
     with pytest.raises(ValueError, match='"sub_status"'):
         make_client().campaign_contacts.list(campaign_id=12, sub_status="other")
+
+
+def test_contacts_list_accepts_abandoned_sub_status(api):
+    route = api.get("/api/v2/campaigns/contacts").mock(return_value=httpx.Response(200, json=PAGE))
+    make_client().campaign_contacts.list(campaign_id=12, sub_status="abandoned")
+    assert route.calls.last.request.url.params["sub_status"] == "abandoned"
+
+
+@pytest.mark.parametrize("date, sent", [
+    (datetime(2026, 3, 1, 22, 30, tzinfo=timezone(timedelta(hours=-4))), "2026-03-01T22:30:00-04:00"),
+    (datetime(2026, 3, 1, 22, 30, tzinfo=timezone(timedelta(hours=1))), "2026-03-01T22:30:00+01:00"),
+    (datetime(2026, 3, 1, 22, 30), "2026-03-01 22:30:00"),
+])
+def test_since_sends_offset_of_aware_datetimes(api, date, sent):
+    route = api.get("/api/v2/leads").mock(return_value=httpx.Response(200, json=PAGE))
+    make_client().leads.since(date)
+    assert route.calls.last.request.url.params["created_at[gte]"] == sent
 
 
 def test_inject_posts_campaign_and_contacts(api):
@@ -182,6 +200,17 @@ def test_login_error_exposes_api_error_message():
         )
         with pytest.raises(ScorimmoApiError, match="limit reached") as exc:
             make_client().get_token()
+    assert exc.value.status_code == 403
+
+
+def test_second_factor_required_is_exposed_in_api_code():
+    with respx.mock(base_url=BASE_URL) as router:
+        router.post("/api/v2/auth/token").mock(
+            return_value=httpx.Response(403, json={"code": 403, "error": "second_factor_required"})
+        )
+        with pytest.raises(ScorimmoApiError) as exc:
+            make_client().get_token()
+    assert exc.value.api_code == "second_factor_required"
     assert exc.value.status_code == 403
 
 

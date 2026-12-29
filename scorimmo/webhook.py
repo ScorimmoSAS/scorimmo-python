@@ -44,13 +44,16 @@ class ScorimmoWebhook:
       new_comment    → lead.comment_added
       new_rdv        → lead.appointment_created
       new_reminder   → lead.reminder_created
-      campaign_contact_updated → campaign.contact_updated (webhooks v2 uniquement)
-      campaign_contact_closed  → campaign.contact_closed  (webhooks v2 uniquement)
-      campaign_closed          → campaign.closed          (webhooks v2 uniquement)
+      campaign_contact_updated → campaign.contact_updated (webhooks v2 et v3)
+      campaign_contact_closed  → campaign.contact_closed  (webhooks v2 et v3)
+      campaign_closed          → campaign.closed          (webhooks v2 et v3)
 
     Tout événement futur inconnu est diffusé sous la forme ``webhook.<internal_event>`` dans
     ``X-Scorimmo-Event`` ; le champ ``event`` du payload garde son nom interne. Les événements
     inconnus sont routés vers le handler spécial ``'unknown'`` s'il est enregistré, sinon ignorés.
+
+    **Dates** : ``Y-m-d H:i:s`` sans fuseau en v1 et v2, ISO 8601 avec offset en v3. La v3 est
+    sinon identique à la v2 ; ``X-Scorimmo-Version`` ne permet pas de les distinguer.
 
     **Idempotence** : Scorimmo garantit une livraison at-least-once (jusqu'à 6 tentatives
     avec backoff exponentiel jusqu'à 60s). Le corps et la signature sont identiques à chaque

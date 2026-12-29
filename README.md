@@ -73,6 +73,8 @@ client = ScorimmoClient(refresh_token=persisted_token)
 
 Le token JWT est géré automatiquement : refresh silencieux à l'expiration puis fallback sur email/password si nécessaire.
 
+> **Double authentification.** Un compte qui y est soumis (gestion des utilisateurs ou des agences, facturation, accès à d'autres comptes, ou activation dans Mon compte) ne peut plus s'authentifier par email/password, ni renouveler un refresh token obtenu ainsi : l'API répond `403` et `e.api_code` vaut `second_factor_required`. Utilisez un compte API dédié sans ces droits, ou le [parcours OAuth](#référence--authentification-oauth).
+
 ### Récupérer les leads récents
 
 ```python
@@ -96,6 +98,8 @@ leads = client.leads.since(
     on_progress=lambda page, count, total, meta: print(f"Page {page}: {total} leads"),
 )
 ```
+
+> Un `datetime` avec `tzinfo` désigne un instant précis ; sans `tzinfo`, il est lu dans le fuseau du compte API. Pour partir du début d'un jour, passez une chaîne : `since("2026-06-01")`.
 
 ### Récupérer un lead par ID
 
@@ -135,7 +139,7 @@ Filtres complets disponibles :
 | `interest` | `str` | `TRANSACTION`, `LOCATION`, `GESTION`… |
 | `origin` | `str` | Origine du lead |
 | `contact_type` | `str` | `physical`, `phone` ou `digital` |
-| `purpose` | `str` | Achat, Location, Bailleur, Vente, Recherche, Locataire, Non renseigné |
+| `purpose` | `str` | Achat, Location, Bailleur, Vente, Recherche, Locataire, Estimation, Non renseigné |
 | `customer_first_name` | `str` | Prénom du contact |
 | `customer_last_name` | `str` | Nom du contact |
 | `customer.email` | `str` | Email (à passer via `**{"customer.email": …}`) |
@@ -150,6 +154,16 @@ Filtres complets disponibles :
 ```python
 client.leads.update(42, {"external_lead_id": "CRM-456", "seller_id": 3533})
 ```
+
+Un lead clôturé, ou en attente de validation de perte, n'est plus modifiable : l'API répond `409` (`e.api_code == "CONFLICT"`).
+
+### Formats des données
+
+- **Téléphones** : renvoyés en E.164 (`+33612345678`) lorsque le numéro est reconnu. Les filtres `phone` et `customer.phone` acceptent aussi le format national (`0612345678`). Si vous rapprochez vos contacts par téléphone, normalisez les deux côtés.
+- **Dates des réponses** : ISO 8601 avec offset, à l'heure de Paris.
+- **Filtres de date** : ils portent sur des jours entiers, lus dans le fuseau du compte API (Europe/Paris par défaut).
+- **Civilité** (`title`) : `M.` / `Mme` en lecture ; `mr`, `mrs` ou le libellé en écriture.
+- **`transfered`** : `True` (appel transféré au vendeur), `False` (tentative sans transfert) ou `None` (aucune tentative).
 
 > **Création de leads :** volontairement non exposée par le SDK. Les leads doivent être créés via l'interface Scorimmo, un formulaire (`client.form.submit`), un webcallback ou un import.
 
@@ -200,7 +214,7 @@ try:
         "new_rdv":      on_new_rdv,
         "new_reminder": on_new_reminder,
         "closure_lead": on_closure_lead,
-        # Webhooks v2 uniquement :
+        # Webhooks v2 et v3 :
         "campaign_contact_updated": on_campaign_contact_updated,
         "campaign_contact_closed":  on_campaign_contact_closed,
         "campaign_closed":          on_campaign_closed,
@@ -216,7 +230,7 @@ except WebhookValidationError:
     pass
 ```
 
-### Headers webhook v2
+### Headers webhook
 
 Chaque requête webhook envoyée par Scorimmo inclut ces headers :
 
@@ -231,6 +245,15 @@ Chaque requête webhook envoyée par Scorimmo inclut ces headers :
 event_name  = webhook.get_semantic_event(headers)  # ex: 'lead.created'
 api_version = webhook.get_api_version(headers)     # ex: '2026-04-20'
 ```
+
+**Format des dates** — il dépend de la version de l'abonnement (champ `version` de `client.webhooks.get(id)`). Le SDK transmet les dates telles quelles :
+
+| Version | Format | Fuseau |
+|---|---|---|
+| `1`, `2` | `2026-12-12 09:00:00` | Non indiqué : `start_time` à l'heure du point de vente, les autres à l'heure de Paris |
+| `3` | `2026-12-12T09:00:00-04:00` | Offset inclus, `datetime.fromisoformat(value)` donne l'instant exact |
+
+La version 3 est sinon identique à la version 2. Le header `X-Scorimmo-Version` a la même valeur pour les deux.
 
 Correspondance entre le champ `event` du payload et `X-Scorimmo-Event` :
 
@@ -296,9 +319,9 @@ Authentification (au choix, fortement recommandé) :
   ☑ Rendez-vous         (new_rdv)
   ☑ Rappel              (new_reminder)
   ☑ Clôture lead        (closure_lead)
-  ☑ Contact de campagne modifié (campaign_contact_updated) — webhook v2 uniquement
-  ☑ Contact de campagne clôturé (campaign_contact_closed)  — webhook v2 uniquement
-  ☑ Campagne clôturée           (campaign_closed)          — webhook v2 uniquement
+  ☑ Contact de campagne modifié (campaign_contact_updated) — webhooks v2 et v3
+  ☑ Contact de campagne clôturé (campaign_contact_closed)  — webhooks v2 et v3
+  ☑ Campagne clôturée           (campaign_closed)          — webhooks v2 et v3
 
 Point(s) de vente concerné(s) : [indiquez vos points de vente]
 ```
@@ -485,7 +508,7 @@ Seuls les fixes et mobiles de France métropolitaine sont acceptés (`400` sinon
 |---|---|---|
 | `campaigns` | `ids`, `store_id`, `status` (`upcoming`, `open`, `closed`) | `id`, `name`, `start`, `end` |
 | `campaign_fields` | `campaign_id`, `store_id` | - |
-| `campaign_contacts` | `campaign_id` (obligatoire), `ids`, `status` (`new`, `recontact`, `no_answer`, `closed`, `validated`), `sub_status` (`no_follow`, `refuse_answer`, `delete_contact`, `no_answer`), `created_at[gte]`, `updated_at[gte]`, `last_contact_at[gte]` (à passer via `**{"last_contact_at[gte]": …}`) | `id`, `created_at`, `updated_at`, `last_contact_at` |
+| `campaign_contacts` | `campaign_id` (obligatoire), `ids`, `status` (`new`, `recontact`, `no_answer`, `closed`, `validated`), `sub_status` (`no_follow`, `refuse_answer`, `delete_contact`, `no_answer`, `abandoned`), `created_at[gte]`, `updated_at[gte]`, `last_contact_at[gte]` (à passer via `**{"last_contact_at[gte]": …}`) | `id`, `created_at`, `updated_at`, `last_contact_at` |
 
 `campaign_contacts.inject()` ajoute jusqu'à 100 contacts à une campagne. `last_name` et `phone` sont obligatoires ; les clés de `answers` sont les `label` retournés par `campaign_fields`. Chaque contact est validé séparément :
 
@@ -521,7 +544,7 @@ client.webhooks.delete(hook["id"])
 errors = client.webhooks.errors(store_id=5, status=500)
 ```
 
-Codes d'évènement : `CREATION_LEAD`, `UPDATE_LEAD`, `NEW_COMMENT`, `RDV`, `REMINDER`, `CLOSE_LEAD`, `CAMPAIGN_CONTACT_UPDATE`, `CAMPAIGN_CONTACT_CLOSED`, `CAMPAIGN_CLOSED`. Les codes `CAMPAIGN_*` sont réservés aux webhooks en version 2 : vérifiez le champ `version` de vos webhooks, l'API répond `400` sur un webhook v1.
+Codes d'évènement : `CREATION_LEAD`, `UPDATE_LEAD`, `NEW_COMMENT`, `RDV`, `REMINDER`, `CLOSE_LEAD`, `CAMPAIGN_CONTACT_UPDATE`, `CAMPAIGN_CONTACT_CLOSED`, `CAMPAIGN_CLOSED`. Les codes `CAMPAIGN_*` sont réservés aux webhooks en version 2 ou 3 : vérifiez le champ `version` de vos webhooks, l'API répond `400` sur un webhook v1.
 
 `list()` accepte `ids`, `store_id`, `name`, `version`, `event`, `created_at[gte]`, `created_at[lte]` et le tri sur `id`, `created_at`, `updated_at`, `name`. `errors()` accepte `store_id`, `webhook_name`, `code`, `status` (code HTTP retourné par votre URL), `created_at[gte]`, `created_at[lte]`.
 
@@ -642,7 +665,7 @@ Les erreurs de `register()`, `exchange_code()` et `revoke()` lèvent une `Scorim
 
 ### `new_lead` — Nouveau lead reçu
 
-Payload : objet lead complet — `id`, `store_id`, `interest`, `status`, `origin`, `contact_type`, `seller_present_on_creation`, `customer` (`first_name`, `last_name`, `email`, `phone`, `other_phone`, `pro`, `legal_name`, `former`…), `seller` (`id`, `first_name`, `last_name`, `email`, `is_virtual?`), `requests` (liste de biens avec clés en français : `"Type de bien"`, `"Prix"`, `"Surface"`, `"Ville"`, `"Code postal"`, `"Référence"`/`"Programme"`), `additional_fields`, `comments`, `external_lead_id?`, `external_customer_id?`.
+Payload : objet lead complet — `id`, `store_id`, `interest`, `status`, `origin`, `contact_type`, `seller_present_on_creation`, `transfered`, `customer` (`first_name`, `last_name`, `email`, `phone`, `other_phone`, `pro`, `legal_name`, `former`…), `seller` (`id`, `first_name`, `last_name`, `email`, `is_virtual?`), `requests` (liste de biens avec clés en français : `"Type de bien"`, `"Prix"`, `"Surface"`, `"Ville"`, `"Code postal"`, `"Référence"`/`"Programme"`), `additional_fields`, `comments`, `external_lead_id?`, `external_customer_id?`.
 
 ### `update_lead` — Lead modifié
 
@@ -676,17 +699,19 @@ def on_closure_lead(event: dict) -> None:
         ...
 ```
 
+> L'archivage d'un point de vente clôture ses leads en cours sans émettre `closure_lead`, et le retrait d'un univers peut faire de même. Resynchronisez avec `leads.since(date, field="updated_at")` si l'état clôturé est critique.
+
 ### `campaign_contact_updated` — Contact de campagne modifié
 
-Webhooks v2 uniquement. `contact_id`, `campaign_id`, `store_id`, `updated_at`, puis les seuls champs modifiés : `status`, `sub_status` (peut valoir `null`), `answers` (réponses nouvelles ou changées, indexées par `label`), `customer` (champs modifiés, `null` pour un champ vidé). Un passage à `closed` ou `validated` émet `campaign_contact_closed` à la place.
+Webhooks v2 et v3. `contact_id`, `campaign_id`, `store_id`, `updated_at`, puis les seuls champs modifiés : `status`, `sub_status` (peut valoir `null`), `answers` (réponses nouvelles ou changées, indexées par `label`), `customer` (champs modifiés, `null` pour un champ vidé). Un passage à `closed` ou `validated` émet `campaign_contact_closed` à la place.
 
 ### `campaign_contact_closed` — Contact de campagne clôturé
 
-Webhooks v2 uniquement. État complet du contact à son passage à `closed` ou `validated` : `contact_id`, `campaign_id`, `store_id`, `status`, `sub_status`, `customer`, `answers` (une entrée par question, `null` sans réponse), `comment`, `call_count`, `first_contact_at`, `last_contact_at`, `closed_at`. La clôture manuelle d'une campagne n'émet aucun évènement par contact : seul `campaign_closed` part.
+Webhooks v2 et v3. État complet du contact à son passage à `closed` ou `validated` : `contact_id`, `campaign_id`, `store_id`, `status`, `sub_status`, `customer`, `answers` (une entrée par question, `null` sans réponse), `comment`, `call_count`, `first_contact_at`, `last_contact_at`, `closed_at`. La clôture manuelle d'une campagne n'émet aucun évènement par contact : seul `campaign_closed` part.
 
 ### `campaign_closed` — Campagne clôturée
 
-Webhooks v2 uniquement. `campaign_id`, `store_id`, `name`, `start`, `end` (`Y-m-d`), `closed_at` (`Y-m-d H:i:s`), `close_reason` (`manual` pour une clôture manuelle, `end_date` si la date de fin est atteinte).
+Webhooks v2 et v3. `campaign_id`, `store_id`, `name`, `start`, `end` (`Y-m-d`), `closed_at`, `close_reason` (`manual` pour une clôture manuelle, `end_date` si la date de fin est atteinte).
 
 > Pour la structure complète de chaque payload, consultez la [documentation webhooks](https://pro.scorimmo.com/webhook/doc).
 
@@ -709,6 +734,7 @@ except ScorimmoAuthError:
 except ScorimmoApiError as e:
     print(f"Erreur API {e.status_code} ({e.api_code}) : {e}")
     # Codes courants : 400 (VALIDATION_ERROR), 403 (FORBIDDEN), 404 (NOT_FOUND),
+    # 409 (CONFLICT : lead clôturé, injection de campagne en cours),
     # 422 (validation), 429 (trop de requêtes)
     champs_refuses = e.get_field_errors()  # [{"field": "email", "message": "..."}] sur un 422
     delai = e.retry_after                  # secondes à attendre sur un 429, sinon None
