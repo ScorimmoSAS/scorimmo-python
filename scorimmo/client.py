@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import urlencode
@@ -90,6 +91,7 @@ class ScorimmoClient:
         self._access_token: str | None = None
         self._refresh_token: str | None = refresh_token
         self._token_expires_at: datetime | None = None
+        self._token_lock = threading.RLock()
 
         self._http = http_client or httpx.Client(
             base_url=self._base_url,
@@ -132,8 +134,15 @@ class ScorimmoClient:
         Si le refresh token est rejeté et que des identifiants sont disponibles, le client
         bascule automatiquement sur l'authentification email/password.
 
+        Les threads qui partagent le client attendent le même renouvellement : présenter deux
+        fois un refresh token OAuth révoque toute la chaîne.
+
         :raises ScorimmoAuthError: Si toutes les tentatives d'authentification échouent.
         """
+        with self._token_lock:
+            return self._get_token_locked()
+
+    def _get_token_locked(self) -> str:
         if (
             self._access_token is not None
             and self._token_expires_at is not None
@@ -179,7 +188,8 @@ class ScorimmoClient:
 
         :raises ScorimmoAuthError: Si le refresh token est invalide ou révoqué.
         """
-        return self._exchange_refresh_token(refresh_token)
+        with self._token_lock:
+            return self._exchange_refresh_token(refresh_token)
 
     def get_refresh_token(self) -> str | None:
         """
@@ -256,8 +266,9 @@ class ScorimmoClient:
             self._logger.warning(
                 "[Scorimmo] 401 on authenticated request, invalidating cached token and retrying once"
             )
-            self._access_token = None
-            self._token_expires_at = None
+            with self._token_lock:
+                self._access_token = None
+                self._token_expires_at = None
             return self._raw_request(method, path, body, authenticate=True)
 
     def request_unauthenticated(self, method: str, path: str, body: Any = None) -> Any:

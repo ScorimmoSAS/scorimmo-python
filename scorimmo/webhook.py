@@ -124,11 +124,10 @@ class ScorimmoWebhook:
         if self._signature_secret is not None:
             self._assert_signature(headers, raw_body)
 
-        body_str = raw_body.decode("utf-8") if isinstance(raw_body, (bytes, bytearray)) else raw_body
-
         try:
+            body_str = raw_body.decode("utf-8") if isinstance(raw_body, (bytes, bytearray)) else raw_body
             payload = json.loads(body_str)
-        except json.JSONDecodeError as e:
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
             raise WebhookValidationError("Payload must be a valid JSON object") from e
 
         if not isinstance(payload, dict):
@@ -198,7 +197,8 @@ class ScorimmoWebhook:
         )
         body_bytes = raw_body.encode("utf-8") if isinstance(raw_body, str) else bytes(raw_body)
         expected = hmac.new(secret.encode("utf-8"), body_bytes, sha256).hexdigest()
-        return hmac.compare_digest(expected, received)
+        # En bytes : compare_digest lève une TypeError sur une chaîne non ASCII.
+        return hmac.compare_digest(expected.encode("ascii"), received.encode("utf-8", "replace"))
 
     def verifies_signature(self) -> bool:
         """

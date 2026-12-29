@@ -4,6 +4,13 @@ Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/). 
 
 La version du SDK est distincte de `X-Scorimmo-Version`, qui date le contrat de l'API.
 
+## [1.2.1] - 2026-12-29
+
+### Corrigé
+
+- Les threads qui partagent un `ScorimmoClient` attendent un seul renouvellement de token. Chacun lançait le sien, ce qui pouvait révoquer la chaîne OAuth ou, par email/password, atteindre la limite de 5 refresh tokens.
+- `ScorimmoWebhook` lève `WebhookAuthError` sur une signature non ASCII et `WebhookValidationError` sur un corps non UTF-8, au lieu d'une exception non gérée (500).
+
 ## [1.2.0] - 2026-12-29
 
 ### Ajouté

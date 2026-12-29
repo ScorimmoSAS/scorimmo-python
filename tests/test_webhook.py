@@ -70,6 +70,17 @@ def test_rejects_invalid_hmac_signature():
         webhook.parse({"x-signature-256": "sha256=deadbeef"}, NEW_LEAD_PAYLOAD)
 
 
+def test_rejects_non_ascii_signature():
+    webhook = ScorimmoWebhook(signature_secret=HMAC_SECRET)
+    with pytest.raises(WebhookAuthError):
+        webhook.parse({"X-Signature-256": "sha256=é"}, NEW_LEAD_PAYLOAD)
+
+
+def test_rejects_non_utf8_body():
+    with pytest.raises(WebhookValidationError):
+        ScorimmoWebhook().parse({}, b"\xff")
+
+
 def test_rejects_missing_signature_header():
     webhook = ScorimmoWebhook(signature_secret=HMAC_SECRET)
     with pytest.raises(WebhookAuthError):

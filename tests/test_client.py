@@ -1,3 +1,6 @@
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -72,6 +75,28 @@ def test_constructor_accepts_refresh_token_only():
 
 
 # ── Token flow ────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("credentials, expected", [
+    ({"refresh_token": "initial", "oauth_client_id": "abc"}, ["initial"]),
+    ({"email": "api@agence.fr", "password": "secret"}, [None]),
+])
+def test_threads_share_a_single_renewal(credentials, expected):
+    presented = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path in ("/api/v2/oauth/token", "/api/v2/auth/token"):
+            presented.append(json.loads(request.content).get("refresh_token"))
+            time.sleep(0.05)
+            return httpx.Response(200, json=token_response())
+        return httpx.Response(200, json=make_page([]))
+
+    http = httpx.Client(transport=httpx.MockTransport(handler), base_url=BASE_URL)
+    client = ScorimmoClient(http_client=http, **credentials)
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(lambda _: client.leads.list(), range(6)))
+
+    assert presented == expected
+
 
 @respx.mock
 def test_get_token_authenticates_and_caches():
